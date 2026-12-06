@@ -120,6 +120,8 @@ const ZH = {
   status: {
     longRunningHeadline: '⏱ 任务进行中',
     stallHeadline: '⚠️ 疑似卡住',
+    idleUnfinishedHeadline: '⚠️ 会话未完成',
+    idleUnfinishedDetail: '会话已空闲超过 10 秒，尚未确认完成，请检查。',
     runtimeLine: (elapsed, idle) => `已运行 ${elapsed}，最近活动 ${idle} 前`,
     stallHint: '长工具执行可能误报；可回复 /stop 取消，或调大 events.stall.afterMs',
     stopHint: '回复 /stop 取消',
@@ -499,6 +501,8 @@ Session commands: see /help (answered by the session router).`,
   status: {
     longRunningHeadline: '⏱ Task still running',
     stallHeadline: '⚠️ Possibly stalled',
+    idleUnfinishedHeadline: '⚠️ Session unfinished',
+    idleUnfinishedDetail: 'This session has been idle for over 10 seconds without confirmed completion. Please check.',
     runtimeLine: (elapsed, idle) => `Running ${elapsed}, last activity ${idle} ago`,
     stallHint: 'Long tool call may be a false alarm; reply /stop to cancel, or raise events.stall.afterMs',
     stopHint: 'Reply /stop to cancel',

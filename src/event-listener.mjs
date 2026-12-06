@@ -1,7 +1,6 @@
 // dsh-notifier event-listener.mjs
-// 自动状态推送触发线：监听 session/event（turn/end、approval/asked）与 agent/error 总线，
-// 统一走 notifyAll 广播。防抖：turn/end 按 session 做尾沿 10s 合并（同 session 不刷屏）；
-// approval/asked 与 agent/error 即时推送。dedup：按 session.id:seq / agent.id:turn:step 去重（24h）。
+// Completed turns retain the normal debounce/routing chain. Errors never push
+// directly; an observed unfinished turn may notify after 10 seconds of real idle.
 
 import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
@@ -10,6 +9,7 @@ import { createHostEventRegistrar, normalizeSessionEventArgs } from './host-even
 import { createLog } from './log.mjs'
 // v0.5 状态上报 + 动作闭环
 import { createTurnTracker } from './status/turn-tracker.mjs'
+import { createIdleUnfinishedTracker } from './status/idle-unfinished.mjs'
 import { normalizeInbound, buildActionPayload } from './inbound/_contract.mjs'
 import { guardTargets } from './inbound/target-guard.mjs'
 // S-05（CWE-200）出站片段脱敏：minimal（默认）打码密钥形态 + 摘录降为 80 字符
@@ -18,6 +18,7 @@ import { maskSecrets, normalizeRedaction, MINIMAL_EXCERPT_CHARS } from './redact
 import { stringsOf } from './strings.mjs'
 // 静音规则：设置页 volatile muteRules 覆盖出站解析（会话/项目粒度静音与白名单）
 import { resolveMuteRule } from './mute-rules.mjs'
+import { stripLocalFileLinks } from './outbound-text.mjs'
 
 /** 取会话所属工作区名：cwd 末段，否则 session id。 */
 export function workspaceNameOf(session) {
@@ -161,7 +162,8 @@ export function intentToMessage(intent, { assistantText = '', config = {} } = {}
   const prefix = typeof config.titlePrefix === 'string' ? config.titlePrefix.trim() : ''
   const title = `${prefix.length > 0 ? `${prefix} ` : ''}${intent.headline}`
   const minimal = normalizeRedaction(config.redaction) === 'minimal'
-  let excerpt = assistantText
+  // Remove local destinations before the tail excerpt can cut a Markdown link.
+  let excerpt = stripLocalFileLinks(assistantText)
   if (minimal && excerpt.length > MINIMAL_EXCERPT_CHARS) {
     excerpt = excerpt.slice(-MINIMAL_EXCERPT_CHARS) // 尾沿：结论通常在最后
   }
@@ -341,6 +343,9 @@ export function createEventListener(ctx, notifier, resolvedConfig, wiring = {}) 
    *  容忍两种形状：resolveConfig 归一化的 { enabled, kinds } 与原始的 { completed: false } 直传。 */
   const eventAllowed = (intent) => {
     if (intent.event === 'turn/end') {
+      // Failure/interruption events are never an outbound trigger. The idle
+      // observer runs independently of these legacy reason-level switches.
+      if (intent.kind !== 'completed') return false
       const turnEnd = events.turnEnd
       if (turnEnd === false) return false
       if (turnEnd?.enabled === false) return false
@@ -432,7 +437,7 @@ export function createEventListener(ctx, notifier, resolvedConfig, wiring = {}) 
       const minimal = normalizeRedaction(resolvedConfig.redaction) === 'minimal'
       const cap = minimal ? MINIMAL_EXCERPT_CHARS : 200
       // #32：从有界缓存取最近输出（不再读宿主 session 日志；session.events 于 DSH 0.1.2 移除）
-      let excerpt = assistantCache.get(String(session?.id ?? '')).slice(-cap).trim()
+      let excerpt = stripLocalFileLinks(assistantCache.get(String(session?.id ?? ''))).slice(-cap).trim()
       if (minimal) excerpt = maskSecrets(excerpt)
       if (excerpt !== '') lines.push(`${strings.status.recentOutputPrefix}${excerpt}`)
       lines.push(strings.status.stopHint)
@@ -619,59 +624,49 @@ export function createEventListener(ctx, notifier, resolvedConfig, wiring = {}) 
     })
   }
 
+  const idleUnfinished = createIdleUnfinishedTracker({
+    ...(wiring.idleClock ?? {}),
+    stateStore: wiring.stateStore,
+    readAgent: (id) => ctx.agents?.get?.(id),
+    onError: (error) => warn(`空闲提醒状态检查失败: ${error instanceof Error ? error.message : String(error)}`),
+    onUnfinished: (session) => push({
+      event: 'idle/unfinished',
+      kind: 'unfinished',
+      headline: strings.status.idleUnfinishedHeadline,
+      level: 'timeSensitive',
+      detail: strings.status.idleUnfinishedDetail,
+    }, session),
+  })
+
   const sessionListener = (session, event) => {
     if (!enabled) return
     if (session == null || event == null) return
-    // v0.5：永远最先喂 tracker（独立于 intent 过滤——events.turnEnd 关闭或未知
-    // reason.kind 静默时，turn 生命周期的建档/清档仍需发生，否则卡住判定失真）
+    // Settlement is observed before notification filters/delivery: a muted or
+    // failed completion push must never turn a successful task into a failure.
+    if (subagentEnabled || !isSubagentSession(session)) idleUnfinished.observe(session, event)
     tracker.observe(session, event)
-    // #32：assistant/message 事件流经同一总线——趁事件到达把文本沉淀进有界缓存，
-    // turn/end 正文与心跳摘录改从缓存取（DSH 0.1.2 起 session.events 已移除，issue #32；
-    // 有界语义见 createAssistantTextCache）。本条本身不产生推送 intent，缓存即全部作用。
     if (event.type === 'assistant/message') {
       assistantCache.set(String(session?.id ?? ''), assistantTextOf(event))
     }
-    // 用户活动信号：任何 user/* 事件（发消息/编辑）都证明人在键盘，取消宽限窗内待发打扰
     if (typeof event.type === 'string' && event.type.startsWith('user/')) {
       grace.activity()
       return
     }
     const intent = intentOfSessionEvent(event, strings)
-    if (intent === undefined) return
-    if (!eventAllowed(intent)) return
-    // G-18：approval/asked 即时推送键追加负载摘要（hash6(detail)——detail 由 toolName/
-    // reason 构成）。宿主重放（同 session 同 seq）但负载不同（先请 toolA 后请 toolB）时
-    // 不再互吞；turn 类维持现状——同 seq 即同一事件，负载不参与判定。
+    if (intent === undefined || !eventAllowed(intent)) return
     const base = `${session.id ?? '(anon)'}:${event.seq ?? 0}`
     const key = intent.event === 'approval/asked' ? `${base}:${hash6(intent.detail)}` : base
     if (!dedup.test(key)) return
     if (intent.event === 'turn/end' || intent.event === 'turn/start') {
-      // turn/end 与 turn/start 共用同一防抖 key（session.id）：窗口内 start→end 连续
-      // 时后者替换前者（尾沿合并语义），只发「任务完成」一条；快速连续 turn 同理合并。
-      // 窗口默认 1.5s（原 10s 会让每次完成都多等近 10 秒）。
       debounce.schedule(String(session.id), () => grace.schedule(String(session.id), () => push(intent, session)))
     } else {
       push(intent, session)
     }
   }
 
-  const errorListener = (payload = {}) => {
-    if (!enabled) return
-    if (events.agentError === false) return
-    const agent = payload.agent
-    const agentId = agent?.id ?? agent?.session?.id
-    if (agentId === undefined || agentId === null) return
-    const key = `agent:${agentId}:${payload.turn ?? 0}:${payload.step ?? 0}`
-    if (!dedup.test(key)) return
-    push(intentOfAgentError(payload, strings), agent?.session)
-  }
-
   const hostEvents = createHostEventRegistrar(ctx, warn, Date.now, info)
-  // v0.10 提交7：把宿主事件 registrar 的只读诊断快照外泄给装配层（管理台 /host 的
-  // events.received 视图）。快照只含计数+context/scope 状态，无正文/标识符/凭证。
-  // 回调接线失败绝不致命（诊断能力降级，事件订阅主链路不受影响）。
   if (typeof wiring.onHostEvents === 'function') {
-    try { wiring.onHostEvents(hostEvents) } catch { /* 诊断接线失败不致命 */ }
+    try { wiring.onHostEvents(hostEvents) } catch { /* diagnostic wiring is optional */ }
   }
   const disposeSession = hostEvents.on('session/event', (...args) => {
     const normalized = normalizeSessionEventArgs(args)
@@ -681,29 +676,36 @@ export function createEventListener(ctx, notifier, resolvedConfig, wiring = {}) 
     }
     sessionListener(normalized.session, normalized.event)
   })
-  let disposeError = null
-  const extraDisposers = []
-  disposeError = hostEvents.on('agent/error', errorListener)
-  const disposeAgentDisposed = hostEvents.on('agent/disposed', (payload) => {
+  // No agent/error subscription: neither provider errors nor retry attempts
+  // can bypass the ten-second observation window.
+  const extraDisposers = [
+    hostEvents.on('agent/status', ({ agent, status } = {}) => {
+      if (enabled) idleUnfinished.observeStatus(agent, status)
+    }),
+    hostEvents.on('agent/inbox/inserted', ({ agent } = {}) => {
+      if (enabled) idleUnfinished.observeInbox(agent)
+    }),
+    hostEvents.on('agent/disposed', (payload) => {
       const agent = payload?.agent ?? payload
+      idleUnfinished.forget(agent)
       tracker.observeAgentDisposed(agent)
       const bus = busFn !== null ? (() => { try { return busFn() } catch { return null } })() : null
       const agentId = typeof agent?.id === 'string' ? agent.id : typeof agent?.session?.id === 'string' ? agent.session.id : ''
       if (bus !== null && agentId !== '' && typeof bus.abandonByAgent === 'function') {
         try { bus.abandonByAgent(agentId) } catch { }
       }
-    })
-  if (typeof disposeAgentDisposed === 'function') extraDisposers.push(disposeAgentDisposed)
+    }),
+  ]
 
-  // 返回可被 cordis await 的清理：flush 未到期的 turn/end 防抖与宽限窗任务，并等待所有在途推送完成。
-  // headless 一次性运行在 appExit 前会 dispose 整个树（5s 宽限），Pending 通知因此能送达。
   return () => {
+    // Never flush an idle candidate on HMR/shutdown: only a complete observed
+    // ten-second window may trigger it. Normal completion flush stays intact.
+    idleUnfinished.dispose()
     const triggered = [...debounce.flush(), ...grace.flush()]
-    tracker.dispose() // v0.5：清心跳/卡住定时器
+    tracker.dispose()
     disposeSession?.()
-    disposeError?.()
     for (const dispose of extraDisposers) {
-      try { dispose() } catch { /* 反注册失败不致命 */ }
+      try { dispose?.() } catch { /* best-effort cleanup */ }
     }
     hostEvents.reportZeroEvents()
     return Promise.allSettled([...triggered, notifier.flush()]).then(() => undefined)

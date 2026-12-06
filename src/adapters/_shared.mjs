@@ -80,10 +80,13 @@ export function num(value, fallback, min, max) {
  * 的 baseUrl 任意可配）故障或恶意回包时可返回超大 body——原 response.text() 全量读入
  * 后才截断，内存与日志被放大。流式读前 cap 字符后主动 cancel。
  */
-export async function readTextCapped(response, cap = 65536) {
+export async function readTextCapped(response, cap = 65536, signal) {
   const body = response?.body
   if (body !== null && body !== undefined && typeof body.getReader === 'function') {
     const reader = body.getReader()
+    const cancel = () => { try { reader.cancel().catch(() => {}) } catch { /* closed reader */ } }
+    if (signal?.aborted) cancel()
+    else signal?.addEventListener('abort', cancel, { once: true })
     const decoder = new TextDecoder()
     let out = ''
     try {
@@ -93,7 +96,8 @@ export async function readTextCapped(response, cap = 65536) {
         out += decoder.decode(value, { stream: true })
       }
     } catch { /* 读取中断：已读部分尽力返回 */ } finally {
-      try { reader.cancel().catch(() => {}) } catch { /* 已完结的 reader：无害 */ }
+      signal?.removeEventListener('abort', cancel)
+      cancel()
     }
     return out.slice(0, cap)
   }

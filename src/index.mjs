@@ -327,6 +327,7 @@ export function apply(ctx, config = {}) {
   disposers.push(createEventListener(ctx, notifier, resolved, {
     router,
     registry,
+    stateStore: store,
     // 设置页 volatile 静音规则（config.muteRules 是带 .get() 的 ref；普通对象亦可）。
     muteRules: config.muteRules ?? null,
     bus: () => busRef,

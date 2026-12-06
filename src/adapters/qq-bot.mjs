@@ -6,7 +6,8 @@
 // 入站（WS 网关 + 编号回复）仍由 inbound/qq-gw.mjs 负责，与出站无关。
 
 import { createHash, createHmac, randomBytes } from 'node:crypto'
-import { postJson, str, num, NotifyError, ERROR_CODES } from './_shared.mjs'
+import { postJson, readTextCapped, str, num, NotifyError, ERROR_CODES } from './_shared.mjs'
+import { stripLocalFileLinks } from '../outbound-text.mjs'
 
 export const type = 'qq-bot'
 
@@ -78,22 +79,65 @@ function signHmac(resolved) {
   }
 }
 
+/** A 2xx response can explicitly discard a message. Do not report it as sent,
+ * and do not retry discarded/deduplicated or ambiguous submissions. */
+async function gatewayReceiptOf(response, timeoutMs) {
+  const rejected = (message, code, detail) => {
+    const error = new NotifyError(message, code, { detail })
+    error.noRetry = true
+    return error
+  }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let text
+  try { text = await readTextCapped(response, 16_384, controller.signal) } finally { clearTimeout(timer) }
+  if (controller.signal.aborted) {
+    throw rejected('网关回执读取超时，投递状态未知', ERROR_CODES.TIMEOUT, 'noti-gateway acknowledgement body timed out')
+  }
+  let receipt
+  try { receipt = JSON.parse(text) } catch { /* handled below */ }
+  if (receipt === null || typeof receipt !== 'object' || Array.isArray(receipt)) {
+    throw rejected('网关回执无效，投递状态未知', ERROR_CODES.BAD_UPSTREAM_RESPONSE, `noti-gateway HTTP ${response.status}: invalid JSON acknowledgement`)
+  }
+  if (receipt.dropped === true) {
+    throw rejected('网关已过滤通知（例如静默时段），本次未投递', ERROR_CODES.API_ERROR, 'noti-gateway acknowledgement: dropped')
+  }
+  if (receipt.suppressed === true) {
+    throw rejected('网关已去重，本次未新发通知', ERROR_CODES.API_ERROR, 'noti-gateway acknowledgement: suppressed')
+  }
+  const results = receipt.results !== null && typeof receipt.results === 'object' ? Object.values(receipt.results) : []
+  if (receipt.ok === false || results.some((result) => result?.ok === false)) {
+    throw rejected('网关报告投递失败', ERROR_CODES.API_ERROR, 'noti-gateway acknowledgement: failed')
+  }
+  const positiveResults = results.length > 0 && results.every((result) => result?.ok === true)
+  if (receipt.queued !== true && !(receipt.ok === true && positiveResults)) {
+    throw rejected('网关回执未确认接受，投递状态未知', ERROR_CODES.BAD_UPSTREAM_RESPONSE, 'noti-gateway acknowledgement: unrecognized outcome')
+  }
+  // Queue admission / a gateway outcome is not a recipient read receipt.
+  return { accepted: true, ...(typeof receipt.event_id === 'string' ? { eventId: receipt.event_id } : {}) }
+}
+
 /** 经统一网关（noti-gateway）投递纯推送：汇入统一配额池（落盘+重试+死信）。
  *  msg 可带 image/file 富媒体（{b64,mime?,name?} 内联 或 {ref} 引用 /u/* 分片上传件），
  *  原样透传给网关的 image/file 字段；纯媒体消息不硬造标题。 */
 async function sendViaGateway(resolved, msg) {
+  const deadline = Date.now() + resolved.timeoutMs
   const media = {}
   if (msg.image) media.image = msg.image
   if (msg.file) media.file = msg.file
   const hasMedia = Boolean(media.image || media.file)
-  const text = msg.title.length > 0 ? `${msg.title}\n${msg.content}` : msg.content
+  const safeTitle = stripLocalFileLinks(msg.title)
+  const safeContent = stripLocalFileLinks(msg.content)
+  const text = safeTitle.length > 0 ? `${safeTitle}\n${safeContent}` : safeContent
   const lines = text.split('\n')
   const title = (lines[0] ?? '').trim().slice(0, 100) || (hasMedia ? '' : '(无标题)')
   const body = lines.slice(1).join('\n').trim()
   try {
-    await postJson(`${resolved.gatewayUrl}/n/${encodeURIComponent(resolved.gatewaySource)}`, {
+    const response = await postJson(`${resolved.gatewayUrl}/n/${encodeURIComponent(resolved.gatewaySource)}`, {
       title,
       body,
+      // The gateway accepts debug/info/warn/error, not DSH attention levels.
+      level: msg.level === 'timeSensitive' ? 'warn' : 'info',
       ...media,
     }, {
       headers: { authorization: `Bearer ${resolved.gatewayToken}`, 'x-source': resolved.gatewaySource },
@@ -102,7 +146,7 @@ async function sendViaGateway(resolved, msg) {
       timeoutMs: resolved.timeoutMs,
       channel: 'qq-bot',
     })
-    return true // postJson 非 2xx/网络异常会抛 NotifyError，能走到这里即投递成功（202 入队/200 同步）
+    return await gatewayReceiptOf(response, Math.max(1, deadline - Date.now()))
   } catch (error) {
     try {
       console.error(`[dsh-notifier-gate:qq-bot] 网关投递失败: ${error instanceof Error ? error.message : String(error)}`)
@@ -115,5 +159,5 @@ async function sendViaGateway(resolved, msg) {
  *  直连 QQ 官方 API 的路径已整体移除：网关失败即本条失败（不再静默回退直连，
  *  避免"看起来发出去了、其实是另一条链路"的不可预期）。 */
 export async function send(resolved, msg) {
-  await sendViaGateway(resolved, msg)
+  return sendViaGateway(resolved, msg)
 }
